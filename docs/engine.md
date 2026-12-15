@@ -5,8 +5,8 @@
 
 - 引擎：`engine/a2a.py`
 - 默认库：`state.db`
-- 测试：`python -m unittest discover -s 'engine' -v`（35 个用例）
-- 协议：`PROTOCOL.md`（v2.2）
+- 测试：`python -m unittest discover -s 'engine' -v`（73 个用例，含上下文隔离、安全与 repo_triage 测试）
+- 协议：`PROTOCOL.md`（v2.3）
 - 安全规则：`SECURITY.md`
 
 ```powershell
@@ -87,10 +87,21 @@ stateDiagram-v2
 | `events` | `[ID] [--json] [--limit 1000]` | 按 seq 升序回放 |
 | `signals` | `[--json]` | 持久化信号列表 |
 | `stats` | `[--json]` | 状态/阶段计数、返工总数、inbox processed/failed |
+| `ctx check` | `AGENT [--json] [--openbot-db PATH]` | 该 agent 上下文是否干净（读 OpenBot 的 `context-reset` 标记）；0 clean / 1 dirty / 2 读不到 |
+| `ctx list` | `[--json] [--openbot-db PATH]` | 所有本地 agent 的 clean/dirty 一览 |
 | `wait` | `ID [--timeout SEC] [--interval 0.2]` | completed/delivered=0, failed=1, cancelled=2, timeout=3, not found=1 |
 | `watch` | `[ID] [--interval 0.5]` | 实时 tail 事件，终态退出（码同 wait） |
 | `pump` | `[--json]` | 处理 `inbox/*.json`：成功→processed，失败→failed，同一文件只执行一次 |
 | `board` | — | 写 `ROOT/BOARD.md`（进行中/等待/最近完成） |
+
+## 上下文隔离（v2.3）
+
+派单首行带 `[A2A-CTX NEW <task-id>]` 或 `[A2A-CTX CONT <task-id>]`；`next` 的
+`context.tag` 给出建议标签（execute 返工=CONT，其余=NEW）。低关联任务先由接收方
+`openbot.start_new_chat` 旋转，再重发带 `CLEAN` 的 brief。详见协议 §17。
+
+`ctx check/list` 读取 OpenBot 的只读投影库，必须以 `--openbot-db PATH` 或环境变量
+`OPENBOT_DB` 显式指定；未指定或文件不存在时退出 2，不能当作 clean。
 
 ## 退出码
 
@@ -199,6 +210,7 @@ $py = 'python'
 ## 安全工具（不可信内容）
 
 读取 GitHub、网页、issue/PR、邮件、文档前先用；完整规则见 `SECURITY.md`。
+读取本地仓库副本前先跑 `repo_triage.py scan`。
 
 ### sanitize_untrusted.py
 
@@ -243,6 +255,42 @@ python `
 
 检查 `.env`、私钥、凭据文件、敏感环境变量、git hooks/symlink 配置；只打印名称和路径，
 不打印值。退出码 `3` = 有高危暴露。
+
+### repo_triage.py
+
+```powershell
+$t = 'engine/repo_triage.py'
+$py = 'python'
+
+# 默认人类可读摘要
+& $py $t scan 'repos/repo'
+
+# 完整 JSON 到 stdout
+& $py $t scan 'repos/repo' --json
+
+# 完整 JSON 写到被扫仓库外（父目录须已存在）
+& $py $t scan 'repos/repo' --out 'repos/repo-triage.json'
+```
+
+选项：
+
+- `--json`：完整 JSON 报告输出到 stdout；与 `--out` 同用时只写文件、不重复打印。
+- `--out PATH`：把完整 JSON 报告写到 PATH；父目录必须已存在，解析后不得等于目标或位于目标内，否则退出码 `2` 且不创建文件。
+- `--max-files N`：最多检查的非目录条目数，默认 `5000`。
+- `--max-file-bytes N`：单文件最多读取字节数，默认 `1_000_000`。
+
+三态与退出码：
+
+| 码 | 含义 |
+|---|---|
+| 0 | `CLEAN`：覆盖范围内未发现已知模式，**不是安全保证** |
+| 1 | `INCONCLUSIVE`：有 medium、覆盖不完整（截断/不可读/达到上限）或缺少 commit SHA |
+| 3 | `SUSPICIOUS`：至少命中一个 high 规则 |
+| 2 | 参数、路径或 `--out` 错误 |
+
+JSON 字段要点：顶层含 `schema`、`version`、`target`、`commit_sha`、`scanned_at`、`verdict`、`counts`、`coverage`、`findings`、`limits`；`coverage` 说明扫描/跳过计数、跳过原因与目录、截断/不可读、`limits_hit`、`complete` 与 `.git` 解析结果；每条 finding 含 `rule/severity/category/path/line/message/evidence`，evidence 为单行截断（≤240 字符）并带 `[untrusted] ` 前缀。
+
+安全边界：只读，不执行仓库代码、hook 或依赖安装，不联网，不写入被扫目录，不跟随指向仓库外的符号链接/junction；敏感文件只报路径、不读取内容；`CLEAN` 不等于安全保证。
 
 ## 路径与安全
 

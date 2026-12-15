@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Unit tests for a2a.py (19 cases).
+"""Unit tests for a2a.py (43 cases).
 
 Run from anywhere:
     python -m unittest discover -s engine -v
@@ -417,6 +417,123 @@ class A2ATestCase(unittest.TestCase):
                          [s["name"] for s in self.jrun("signals", "--json")])
         self.jrun("emit", "approval:ap2:ship")
         self.assertEqual(self.status("ap2")["state"], "ready")
+
+
+class ContextIsolationTest(A2ATestCase):
+    """ctx check reads the app projection DB and judges the context-reset marker."""
+
+    AGENT_ID = "agent-plan"
+    THREAD = "openbot-thread-agent-plan"
+
+    def make_openbot_db(self):
+        path = self.root / "openbot.db"
+        con = sqlite3.connect(path)
+        con.executescript(
+            """
+            CREATE TABLE projection_agents (
+              agent_id TEXT PRIMARY KEY, thread_id TEXT, agent_json TEXT NOT NULL
+            );
+            CREATE TABLE projection_thread_messages (
+              thread_id TEXT NOT NULL, message_id TEXT NOT NULL, author TEXT NOT NULL,
+              item_type TEXT, created_at TEXT NOT NULL, ordinal INTEGER NOT NULL,
+              message_json TEXT NOT NULL
+            );
+            """
+        )
+        con.execute(
+            "INSERT INTO projection_agents VALUES (?,?,?)",
+            (self.AGENT_ID, self.THREAD, json.dumps({"name": "plan"})),
+        )
+        con.execute(
+            "INSERT INTO projection_agents VALUES (?,?,?)",
+            ("agent-executor", "openbot-thread-agent-executor", json.dumps({"name": "executor"})),
+        )
+        con.commit()
+        con.close()
+        return path
+
+    def add_message(self, path, author, text, item_type="final_answer", created=None):
+        con = sqlite3.connect(path)
+        ordinal = con.execute(
+            "SELECT coalesce(max(ordinal), -1) + 1 FROM projection_thread_messages"
+        ).fetchone()[0]
+        if created is None:
+            created = f"2026-12-09T10:{ordinal:02d}:00.000Z"
+        con.execute(
+            "INSERT INTO projection_thread_messages VALUES (?,?,?,?,?,?,?)",
+            (self.THREAD, f"m-{ordinal}", author, item_type, created, ordinal,
+             json.dumps({"text": text})),
+        )
+        con.commit()
+        con.close()
+
+    def add_reset(self, path, created=None):
+        self.add_message(path, "system", "New chat started", "context-reset", created)
+
+    def ctx(self, path, *args):
+        return self.run_cli("ctx", *args, "--openbot-db", str(path))
+
+    def test_check_exit_codes_and_fields(self):
+        path = self.make_openbot_db()
+        self.add_message(path, "assistant", "old task")
+        code, out, _ = self.ctx(path, "check", "plan", "--json")
+        self.assertEqual(code, 1)
+        report = json.loads(out)
+        self.assertFalse(report["clean"])
+        self.assertIsNone(report["last_reset_at"])
+        self.assertEqual(report["messages_since_reset"], 1)
+        self.assertEqual(report["thread_id"], self.THREAD)
+
+        self.add_reset(path)
+        code, out, _ = self.ctx(path, "check", "plan", "--json")
+        self.assertEqual(code, 0)
+        self.assertTrue(json.loads(out)["clean"])
+
+        self.add_message(path, "assistant", "next task")
+        code, out, _ = self.ctx(path, "check", self.AGENT_ID, "--json")
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(out)["messages_since_reset"], 1)
+
+    def test_rotate_ack_is_not_dirty(self):
+        path = self.make_openbot_db()
+        self.add_message(path, "assistant", "old task")
+        self.add_reset(path)
+        self.add_message(path, "assistant", "CTX-ROTATE: ok t1")
+        code, out, _ = self.ctx(path, "check", "plan", "--json")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(json.loads(out)["messages_since_reset"], 0)
+
+    def test_list_reports_every_agent(self):
+        path = self.make_openbot_db()
+        code, out, _ = self.ctx(path, "list", "--json")
+        self.assertEqual(code, 1)
+        reports = json.loads(out)
+        self.assertEqual([r["agent"] for r in reports], ["executor", "plan"])
+        self.assertTrue(all(not r["clean"] for r in reports))
+
+    def test_unknown_agent_and_missing_db(self):
+        path = self.make_openbot_db()
+        code, _, err = self.ctx(path, "check", "nobody", "--json")
+        self.assertEqual(code, 1)
+        self.assertIn("not found", err)
+        code, _, err = self.run_cli("ctx", "check", "plan", "--json",
+                                    "--openbot-db", str(self.root / "absent.db"))
+        self.assertEqual(code, 2)
+        self.assertIn("not found", err)
+
+    def test_next_carries_context_tag(self):
+        self.make_task("ctx-new")
+        first = self.jrun("next", "ctx-new", "--json")["next"]
+        self.assertEqual(first["context"], {"mode": "new", "tag": "[A2A-CTX NEW ctx-new]"})
+        self.assertEqual(first["message"][0], "[A2A-CTX NEW ctx-new]")
+
+        self.advance_to_verify("ctx-rework")
+        verify = self.write_artifact("ctx-rework", "verify.md", "fail reasons")
+        self.jrun("verify", "ctx-rework", "--verdict", "FAIL", "--artifact", verify, "--summary", "no")
+        rework = self.jrun("next", "ctx-rework", "--json")["next"]
+        self.assertEqual(rework["stage"], "execute")
+        self.assertEqual(rework["context"]["mode"], "cont")
+        self.assertEqual(rework["context"]["tag"], "[A2A-CTX CONT ctx-rework]")
 
 
 if __name__ == "__main__":

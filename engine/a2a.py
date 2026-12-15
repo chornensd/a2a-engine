@@ -25,6 +25,7 @@ import shutil
 import sqlite3
 import sys
 import time
+from urllib.parse import quote
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -42,6 +43,8 @@ def _allowed_roots() -> tuple[Path, ...]:
 
 
 ALLOWED_ROOTS = _allowed_roots()
+CONTEXT_RESET_ITEM_TYPE = "context-reset"
+CTX_ACK_PREFIX = "CTX-ROTATE"
 SCRIPT_PATH = Path(__file__).resolve()
 PROG = "a2a.py"
 
@@ -440,6 +443,8 @@ def build_next(task: Task, root: Path, db_path: Path) -> dict:
             if task.stage == "verify"
             else f'done {tid} --stage {task.stage} --artifact "{artifact}" --summary "<摘要>"'
         )
+        mode = "cont" if task.stage == "execute" and task.rework_count > 0 else "new"
+        tag = f"[A2A-CTX {mode.upper()} {tid}]"
         return {
             "task_id": tid,
             "state": task.state,
@@ -448,7 +453,9 @@ def build_next(task: Task, root: Path, db_path: Path) -> dict:
             "agent": agent,
             "artifact": str(artifact),
             "command": f'{prefix} claim {tid} --stage {task.stage} --agent {agent}',
+            "context": {"mode": mode, "tag": tag},
             "message": [
+                tag,
                 f"目标：{task.goal}",
                 f"验收：{'；'.join(task.acceptance) if task.acceptance else '（无）'}",
                 f"完成后写 {ARTIFACT_NAMES[key]} 并执行 {finish}。",
@@ -1310,6 +1317,106 @@ def op_signals(store: Store) -> list[dict]:
     return [{"name": r["name"], "ts": r["ts"], "detail": load_json(r["detail"], {})} for r in rows]
 
 
+def openbot_db_path(value: str | None = None) -> Path:
+    raw = value or os.environ.get("OPENBOT_DB")
+    if not raw or not str(raw).strip():
+        raise A2AError(
+            "OpenBot database not specified; use --openbot-db or OPENBOT_DB", 2
+        )
+    path = Path(raw).expanduser()
+    if not path.is_file():
+        raise A2AError(f"OpenBot database not found: {path}", 2)
+    return path
+
+
+def openbot_connect(path: Path) -> sqlite3.Connection:
+    """Read-only connection to the running app's projection database."""
+    uri = "file:" + quote(path.resolve().as_posix(), safe="/:") + "?mode=ro"
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("SELECT 1 FROM projection_agents LIMIT 1").fetchall()
+        return conn
+    except sqlite3.Error as exc:
+        raise A2AError(f"cannot read OpenBot database {path}: {exc}", 2)
+
+
+def openbot_agent_row(conn: sqlite3.Connection, agent: str) -> tuple[sqlite3.Row, dict]:
+    rows = conn.execute("SELECT agent_id, thread_id, agent_json FROM projection_agents").fetchall()
+    matches = []
+    for row in rows:
+        info = load_json(row["agent_json"], {})
+        if agent in (row["agent_id"], info.get("name")):
+            matches.append((row, info))
+    if not matches:
+        known = ", ".join(sorted(str(load_json(r["agent_json"], {}).get("name") or r["agent_id"])
+                                for r in rows)) or "none"
+        raise A2AError(f"agent not found: {agent} (known: {known})", 1)
+    if len(matches) > 1:
+        raise A2AError(f"agent is ambiguous: {agent}", 2)
+    return matches[0]
+
+
+def is_rotate_ack(row: sqlite3.Row) -> bool:
+    text = str(load_json(row["message_json"], {}).get("text") or "").strip()
+    return text.upper().startswith(CTX_ACK_PREFIX)
+
+
+def context_report(conn: sqlite3.Connection, agent: str, db_path: Path) -> dict:
+    row, info = openbot_agent_row(conn, agent)
+    thread_id = row["thread_id"]
+    if not thread_id:
+        raise A2AError(f"agent has no thread: {agent}", 2)
+    messages = conn.execute(
+        "SELECT message_id, author, item_type, created_at, message_json "
+        "FROM projection_thread_messages WHERE thread_id=? ORDER BY created_at, ordinal",
+        (thread_id,),
+    ).fetchall()
+    reset_at = None
+    reset_index = -1
+    for index, message in enumerate(messages):
+        if (message["author"] == "system"
+                and str(message["item_type"] or "") == CONTEXT_RESET_ITEM_TYPE):
+            reset_at = message["created_at"]
+            reset_index = index
+    since = [m for m in messages[reset_index + 1:] if not is_rotate_ack(m)]
+    return {
+        "ok": True,
+        "agent": info.get("name") or agent,
+        "agent_id": row["agent_id"],
+        "thread_id": thread_id,
+        "clean": reset_at is not None and not since,
+        "last_reset_at": reset_at,
+        "messages_since_reset": len(since),
+        "last_message_at": messages[-1]["created_at"] if messages else None,
+        "openbot_db": str(db_path),
+    }
+
+
+def op_ctx_check(agent: str, openbot_db: str | None = None) -> dict:
+    path = openbot_db_path(openbot_db)
+    conn = openbot_connect(path)
+    try:
+        return context_report(conn, agent, path)
+    finally:
+        conn.close()
+
+
+def op_ctx_list(openbot_db: str | None = None) -> list[dict]:
+    path = openbot_db_path(openbot_db)
+    conn = openbot_connect(path)
+    try:
+        rows = conn.execute("SELECT agent_id, agent_json FROM projection_agents").fetchall()
+        names = []
+        for row in rows:
+            info = load_json(row["agent_json"], {})
+            names.append(str(info.get("name") or row["agent_id"]))
+        reports = [context_report(conn, name, path) for name in sorted(names)]
+    finally:
+        conn.close()
+    return reports
+
+
 def op_stats(store: Store) -> dict:
     by_state: dict[str, int] = {}
     by_stage: dict[str, int] = {}
@@ -1656,6 +1763,16 @@ def build_parser() -> argparse.ArgumentParser:
     p = add("stats", "counts and inbox status")
     p.add_argument("--json", action="store_true")
 
+    p = add("ctx", "check context isolation of delegated agents")
+    ctx_sub = p.add_subparsers(dest="ctx_command", metavar="check|list")
+    c = ctx_sub.add_parser("check", help="one agent: clean or dirty")
+    c.add_argument("agent")
+    c.add_argument("--json", action="store_true")
+    c.add_argument("--openbot-db", default=None, help="OpenBot projection database")
+    c = ctx_sub.add_parser("list", help="every local agent")
+    c.add_argument("--json", action="store_true")
+    c.add_argument("--openbot-db", default=None, help="OpenBot projection database")
+
     p = add("wait", "wait for a terminal state")
     p.add_argument("id")
     p.add_argument("--timeout", type=float, default=30.0)
@@ -1733,6 +1850,13 @@ def _human_status(data: Any) -> None:
     print(f"next:      {nxt.get('action')} ({nxt.get('agent') or '-'})")
     if nxt.get("command"):
         print(f"command:   {nxt['command']}")
+
+
+def _human_ctx(reports: list[dict]) -> None:
+    for item in reports:
+        state = "clean" if item["clean"] else "dirty"
+        print(f"{item['agent']:<16} {state:<6} since_reset={item['messages_since_reset']:<5} "
+              f"last_reset={item['last_reset_at'] or '-'}  thread={item['thread_id']}")
 
 
 def _human_events(events: list[dict]) -> None:
@@ -1857,6 +1981,22 @@ def dispatch(store: Store, args: argparse.Namespace, actor: str) -> tuple[Any, i
             print(f"signals:  {data['signals']}")
             print(f"inbox:    processed={data['inbox']['processed']} failed={data['inbox']['failed']}")
         return None, 0
+    if cmd == "ctx":
+        if args.ctx_command == "check":
+            report = op_ctx_check(args.agent, args.openbot_db)
+            if args.json:
+                print_json(report)
+            else:
+                _human_ctx([report])
+            return None, (0 if report["clean"] else 1)
+        if args.ctx_command == "list":
+            reports = op_ctx_list(args.openbot_db)
+            if args.json:
+                print_json(reports)
+            else:
+                _human_ctx(reports)
+            return None, (0 if all(item["clean"] for item in reports) else 1)
+        raise A2AError("ctx requires a subcommand: check AGENT | list")
     if cmd == "wait":
         return None, op_wait(store, args.id, args.timeout, args.interval)
     if cmd == "watch":

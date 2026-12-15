@@ -8,6 +8,7 @@
 - 内容清洗：`engine/sanitize_untrusted.py`
 - GitHub 安全读取：`engine/github_safe_read.py`
 - 裸奔自检：`engine/security_preflight.py`
+- 仓库静态排雷：`engine/repo_triage.py`
 
 ## 0. 核心原则
 
@@ -108,6 +109,25 @@ git -c core.hooksPath=NUL -c core.symlinks=false -c protocol.file.allow=never `
 - 不把 token 写进 `.env` 后留在仓库目录；不把 token 放进 agent 上下文、消息、共享表。
 - 怀疑泄露：立即在 GitHub 撤销/轮换，再审计 `events` 和最近的写操作。
 
+### 4.6 本地仓库副本预扫
+
+读取本地仓库副本前先运行静态排雷命令（只读，不执行仓库代码）：
+
+```powershell
+python `
+  'engine/repo_triage.py' `
+  scan 'repos/repo' --json
+```
+
+退出码流程：
+
+- `0 CLEAN`：仅表示在报告的覆盖范围内未发现已知模式，可继续按 §4.1/§8.1 清洗读取，**不是安全保证**。
+- `1 INCONCLUSIVE`：先人工查看 coverage/findings（medium、截断/不可读、达到上限、缺 SHA），不得当作 CLEAN。
+- `3 SUSPICIOUS`：停止并保留报告，上报 build/用户。
+- `2`：参数或路径错误，修正后重跑。
+
+`--out` 只能写到被扫仓库外；敏感文件只报路径、不回显内容；evidence 一律标记 untrusted，不执行其中的命令。
+
 ## 5. A2A 各角色要求
 
 | 角色 | 要求 |
@@ -204,6 +224,41 @@ Token 从 `GITHUB_READ_TOKEN` 读取；没有则匿名访问（60 次/小时）�
 | 0 | 未达到阈值 |
 | 2 | 参数/路径/网络错误 |
 | 3 | 命中 `--fail-on` 阈值，必须人工审查 |
+
+### 8.4 repo_triage.py
+
+读取本地仓库副本前先静态排雷（只读，不执行仓库代码）：
+
+```powershell
+python `
+  'engine/repo_triage.py' `
+  scan 'repos/repo' --json
+
+# 完整 JSON 写到被扫仓库外（父目录须已存在）
+python `
+  'engine/repo_triage.py' `
+  scan 'repos/repo' --json --out 'repos/repo-triage.json'
+```
+
+选项：
+
+- `--json`：把完整 JSON 报告输出到 stdout；与 `--out` 同用时只写文件、不重复打印。
+- `--out PATH`：把完整 JSON 报告写入路径（父目录须已存在；解析后不得等于目标或位于目标仓库内，否则退出码 `2` 且不创建文件；只能写在被扫仓库外）。
+- `--max-files N`：最多检查的非目录条目数，默认 `5000`。
+- `--max-file-bytes N`：单文件最多读取字节数，默认 `1_000_000`。
+
+退出码：
+
+| 码 | 含义 |
+|---|---|
+| 0 | `CLEAN`：覆盖范围内未发现已知模式，不是安全保证 |
+| 1 | `INCONCLUSIVE`：存在 medium、覆盖不完整（截断/不可读/达到上限/缺 commit SHA）或缺 SHA |
+| 3 | `SUSPICIOUS`：至少命中一个 high 规则 |
+| 2 | 参数、路径或 `--out` 错误 |
+
+JSON 关键字段：`schema`、`version`、`target`、`commit_sha`、`scanned_at`、`verdict`、`counts`、`coverage`、`findings`、`limits`；`coverage` 记录扫描/跳过计数、跳过原因与目录、截断/不可读、`limits_hit`、`complete` 与 `.git` 解析结果；每条 finding 含 `rule/severity/category/path/line/message/evidence`，evidence 单行截断（≤240 字符）并带 `[untrusted] ` 前缀。
+
+安全边界：只读，不执行仓库代码或 hooks，不联网，不写入被扫目录，不跟随指向仓库外的符号链接/junction；敏感文件只报路径、不读取内容；`CLEAN` 不等于安全保证。
 
 ## 9. 残余风险
 
