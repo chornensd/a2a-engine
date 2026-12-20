@@ -15,6 +15,7 @@ Python 3.11+，只用标准库，核心是单文件 `engine/a2a.py`。
 - 返工上限、deadline、心跳、抢占、恢复、幂等 inbox。
 - 人工审批：`require-approval` 只挂起任务，不写 `signals`；只有编排者在用户确认后 `emit` 才算批准。
 - 上下文隔离：`next` 输出 `context.mode/tag` 与 `[A2A-CTX ...]` 首行；`ctx check/list` 读取 OpenBot 投影库的 `context-reset` 标记，投影库必须显式指定，未指定或不存在时退出 2。
+- 最小上下文文档设计：`docs/PROTOCOL.md` v2.4 为精简主档，`docs/security/<role>.md` 按角色拆分速查卡，降低无关上下文并强化角色边界。
 - 仓库静态排雷：`repo_triage.py` 只读扫描本地仓库副本，输出 `CLEAN` / `INCONCLUSIVE` / `SUSPICIOUS`，不执行仓库代码。
 - 安全配套：不可信文本清洗、GitHub 固定 commit SHA 读取、凭据暴露自检、本地仓库静态排雷。
 
@@ -31,10 +32,11 @@ engine/
   test_repo_triage.py     # 14 个用例
   test_security.py        # 16 个用例
 docs/
-  PROTOCOL.md             # 协作协议 v2.3
-  SECURITY.md             # 不可信内容与提示词注入防护
+  PROTOCOL.md             # 协作协议精简主档 v2.4
+  SECURITY.md             # 不可信内容与提示词注入防护 v1.1（含角色卡索引）
+  security/               # 按角色分段安全速查卡（build/plan/executor/correct/doubter）
   engine.md               # 完整命令速查
-  archive/                # 历史协议版本
+  archive/                # 历史协议与安全基线版本
 ```
 
 ## 快速开始
@@ -80,10 +82,11 @@ stateDiagram-v2
 
 ## 文档
 
-- [`docs/PROTOCOL.md`](docs/PROTOCOL.md) — 角色边界、状态机、阶段契约、审批门禁、不可信内容规则与上下文隔离（v2.3）。
-- [`docs/SECURITY.md`](docs/SECURITY.md) — 威胁模型、信任分级、GitHub 规则、仓库静态排雷 repo_triage 用法。
+- [`docs/PROTOCOL.md`](docs/PROTOCOL.md) — 协作协议精简主档 v2.4（保留全部硬门禁与核心流程）。
+- [`docs/security/`](docs/security/) — 按角色拆分的安全速查卡（最小上下文，各角色只读自己那一张）。
+- [`docs/SECURITY.md`](docs/SECURITY.md) — 威胁模型、信任分级、GitHub 规则、仓库静态排雷 repo_triage 用法（v1.1，含角色卡索引）。
 - [`docs/engine.md`](docs/engine.md) — 全部命令、参数、退出码、inbox 格式。
-- [`docs/archive/`](docs/archive/) — v1、v2.0、v2.1 协议原文，只读保留。
+- [`docs/archive/`](docs/archive/) — v1、v2.0、v2.1、v2.3 协议与 SECURITY v1.0 原文，只读保留。
 
 ## 配置
 
@@ -113,7 +116,7 @@ python -m unittest discover -s engine -v
 - `state.db` 运行数据库与会话状态；
 - 本机绝对路径和本机权限基线，改为 `A2A_ALLOWED_ROOTS` 与通用模板。
 
-本次同步本地 v2.3 上下文隔离与 `repo_triage` 工具；仅保留路径可移植化处理（`A2A_ALLOWED_ROOTS`、相对默认库、无内置本机 OpenBot DB 路径）。
+本次更新（v2.4）：将 `docs/PROTOCOL.md` 精简为主档并新增 `docs/security/` 角色速查卡（完整 v2.3 与 SECURITY v1.0 已归档至 `docs/archive/`）；保持路径可移植化（`A2A_ALLOWED_ROOTS`、相对默认库、无本机路径）。
 
 ## License
 

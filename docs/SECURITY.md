@@ -1,10 +1,14 @@
 # 不可信内容与提示词注入防护
 
-版本 **1.0**，日期 **2026-11-07**。适用于 build / plan / executor / correct / doubter 及后续新增的所有 agent。
+版本 **1.1**（2026-12-20，新增按角色分段速查索引；v1.0 原文归档于 `docs/archive/SECURITY-v1.0-2026-11-07.md`）。适用于 build / plan / executor / correct / doubter 及后续新增的所有 agent。
+
+> **按需速查（最小上下文原则，日常只读自己那一张）**：
+> - `docs/security/build.md`（总控）｜`docs/security/plan.md`（规划）｜`docs/security/executor.md`（执行）｜`docs/security/correct.md`（核验修正）｜`docs/security/doubter.md`（红队质疑）
+> - 本文件保留完整威胁模型、GitHub 克隆命令、`repo_triage.py` 字段与残余风险，仅在涉及外部仓库审计、工具细则或安全事件响应时查阅。
 
 配套文件：
 
-- 协议门禁摘要：`PROTOCOL.md` §16
+- 协议门禁摘要：`docs/PROTOCOL.md` §6
 - 内容清洗：`engine/sanitize_untrusted.py`
 - GitHub 安全读取：`engine/github_safe_read.py`
 - 裸奔自检：`engine/security_preflight.py`
@@ -270,3 +274,4 @@ JSON 关键字段：`schema`、`version`、`target`、`commit_sha`、`scanned_at
 ## 10. 变更
 
 - v1.0（2026-11-07）：首版；配合 `PROTOCOL.md` v2.2 §16 生效。
+- v1.1（2026-12-20）：新增 `docs/security/` 按角色分段速查索引；配合 `PROTOCOL.md` v2.4 生效。
